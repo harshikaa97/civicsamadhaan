@@ -1,0 +1,90 @@
+# Local development stack: Postgres + the API with hot reload.
+#
+# Run:   docker compose up --build
+# Then:  http://localhost:8000/docs
+#
+# Redis and Celery join this file when the triage pipeline is added — not before.
+
+name: civicsamadhaan
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-civic}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-civicsamadhaan}
+    ports:
+      # Exposed on the host so `psql`, Alembic and `pytest` can reach the same
+      # database you see in the container.
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # pg_isready only answers whether the server accepts connections; it does
+      # not need credentials to be useful, but passing them avoids a false
+      # positive when the role/database are still being created.
+      test:
+        ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-civic} -d ${POSTGRES_DB:-civicsamadhaan}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # IMPORTANT: this overrides DATABASE_URL from .env.
+      #
+      # .env points at localhost:5432, which is correct for running uvicorn and
+      # pytest on the host, but inside the container "localhost" is the API
+      # container itself. Here the database is reached at the service name, db.
+      # Compose's `environment` takes precedence over `env_file`, which is what
+      # makes the same .env work for both cases.
+      #
+      # If the password contains URL-special characters, it must be
+      # percent-encoded — otherwise asyncpg parses the URL incorrectly.
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-civic}:${POSTGRES_PASSWORD:-change-me}@db:5432/${POSTGRES_DB:-civicsamadhaan}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        # Wait for the healthcheck, not just the container start: Postgres
+        # accepts TCP connections well before it is ready to serve queries.
+        condition: service_healthy
+    volumes:
+      # Hot reload in development. Production images get no bind mounts.
+      - ./app:/app/app
+    command:
+      ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    healthcheck:
+      # /health/live on purpose: it answers "is this process alive" without
+      # touching the database, so a database blip does not mark the API unhealthy
+      # and trigger a restart loop. Use /health/ready for traffic routing.
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import sys
+          import urllib.request
+
+          try:
+              response = urllib.request.urlopen(
+                  "http://127.0.0.1:8000/api/v1/health/live", timeout=2
+              )
+              sys.exit(0 if response.status == 200 else 1)
+          except Exception:
+              sys.exit(1)
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  pgdata:
