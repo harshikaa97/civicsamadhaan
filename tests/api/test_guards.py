@@ -121,10 +121,13 @@ async def test_malformed_token_returns_the_same_401_as_a_missing_one(
     assert malformed.headers["www-authenticate"] == missing.headers["www-authenticate"]
 
 
+import base64
 async def test_non_bearer_scheme_is_treated_as_no_token(client: AsyncClient) -> None:
+    credentials = base64.b64encode(b"test@example.com:dummy").decode()
+
     response = await client.get(
         "/api/v1/auth/me",
-        headers={"Authorization": "Basic YXNoYUBleGFtcGxlLmNvbTpwdw=="},
+        headers={"Authorization": f"Basic {credentials}"},
     )
 
     assert response.status_code == 401

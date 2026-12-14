@@ -23,7 +23,7 @@ from app.core.security import (
     verify_dummy_password,
     verify_password,
 )
-
+TEST_PASSWORD = "unit-test-password"
 
 def _b64url(data: dict[str, object]) -> str:
     raw = json.dumps(data, separators=(",", ":")).encode()
@@ -34,23 +34,22 @@ def _b64url(data: dict[str, object]) -> str:
 
 
 def test_hash_uses_argon2id_and_hides_the_password() -> None:
-    hashed = hash_password("correct horse battery staple")
+    hashed = hash_password(TEST_PASSWORD)
 
     assert hashed.startswith("$argon2id$")
-    assert "correct horse battery staple" not in hashed
+    assert TEST_PASSWORD not in hashed
 
 
 def test_same_password_hashes_differently() -> None:
-    """A random salt per hash, so identical passwords are not identical rows."""
-    assert hash_password("same-password") != hash_password("same-password")
+    assert hash_password(TEST_PASSWORD) != hash_password(TEST_PASSWORD)
 
 
 def test_verify_accepts_the_correct_password() -> None:
-    assert verify_password("s3cret-passphrase", hash_password("s3cret-passphrase")) is True
+    assert verify_password(TEST_PASSWORD, hash_password(TEST_PASSWORD)) is True
 
 
 def test_verify_rejects_a_wrong_password() -> None:
-    assert verify_password("wrong-password", hash_password("s3cret-passphrase")) is False
+    assert verify_password("wrong-test-password", hash_password(TEST_PASSWORD)) is False
 
 
 def test_verify_rejects_a_malformed_hash() -> None:
