@@ -2,8 +2,8 @@
 
 **Project:** AI-powered civic grievance management platform (backend)
 **Version:** 0.1.0 · **Status:** foundation, authentication, the grievance
-endpoints and status history are complete and verified. No production deployment
-yet.
+endpoints, status history, assignment and the officer queue are complete and
+verified. No production deployment yet.
 **Written:** 14 December 2026, from the code in this archive.
 
 This document is for the next developer. It says what the system must do, how it
@@ -27,7 +27,7 @@ and the department.
 | Role | Who | May do |
 | --- | --- | --- |
 | `citizen` | any resident | register, log in, file complaints, read their own complaints |
-| `officer` | municipal staff | everything a citizen may do, plus change a complaint's status |
+| `officer` | municipal staff | everything a citizen may do, plus change a status, assign a complaint and work the queue |
 | `admin` | system owner | everything an officer may do; will get user and department management |
 
 Roles are a database enum. Nobody can grant themselves a role over HTTP: staff
@@ -49,11 +49,12 @@ Done:
 - FR-8 Officers and admins change a complaint's status.
 - FR-9 Record who changed a status, when, and from what; show the record to the
   reporter and to staff.
+- FR-10 Assign a complaint to a department and an officer; clear either again.
+- FR-11 Officer queue: every complaint, filtered by status, department and
+  assignment, newest first with paging.
 
 Not done yet (see section 7 for order):
 
-- FR-10 Assign a complaint to a department and an officer.
-- FR-11 Officer queue: all complaints, with filters.
 - FR-12 AI text classification and department suggestion.
 - FR-13 Citizen notifications (email or SMS) on status change.
 - FR-14 Attachments (photos) and location.
@@ -145,7 +146,9 @@ add a `details` array.
 
 | Status | Code | Raised by |
 | --- | --- | --- |
-| 400 | `invalid_status` | grievances service: unknown status code |
+| 400 | `invalid_assignee` | assignment: no such user, inactive account, or not staff |
+| 400 | `invalid_department` | assignment: no such department, or a retired one |
+| 400 | `invalid_status` | grievances service: unknown status code (a status change or a queue filter) |
 | 401 | `invalid_credentials` | login: unknown email or wrong password (one response for both) |
 | 401 | `not_authenticated` | token guard: missing, malformed, expired, forged, deleted or deactivated user |
 | 403 | `account_inactive` | login: correct password, deactivated account |
@@ -204,8 +207,13 @@ administrator may extend without a deployment, so it is a table with seeded rows
 | GET | `/api/v1/auth/me` | signed-in | the account behind the token |
 | POST | `/api/v1/grievances` | signed-in | file a complaint |
 | GET | `/api/v1/grievances` | signed-in | own complaints, newest first |
+| GET | `/api/v1/grievances/queue` | officer, admin | every complaint, filtered |
 | PATCH | `/api/v1/grievances/{id}/status` | officer, admin | change the status |
+| PATCH | `/api/v1/grievances/{id}/assignment` | officer, admin | set or clear the department and officer |
 | GET | `/api/v1/grievances/{id}/history` | reporter, officer, admin | every change to the status, newest first |
+
+The queue route is declared before the `/{id}` routes, so `queue` is read as a
+path of its own and not as a grievance id.
 
 Interactive documentation is at `/docs`. Login there with the Authorize button.
 
@@ -271,10 +279,10 @@ civicsamadhaan/
 │   │       ├── router.py         the one place the URL tree is assembled
 │   │       ├── health.py         /live, /ready
 │   │       ├── auth.py           /register, /login, /me
-│   │       └── grievances.py     POST, GET, PATCH status, GET history
+│   │       └── grievances.py     POST, GET, GET queue, PATCH status/assignment, GET history
 │   ├── modules/
 │   │   ├── users/                models, schemas, repository, service, throttle, errors
-│   │   ├── departments/          model only (no endpoints yet)
+│   │   ├── departments/          model and repository (no endpoints yet)
 │   │   └── grievances/           models, schemas, repository, service, errors
 │   └── scripts/
 │       └── create_user.py        CLI: create an officer or admin account
@@ -288,6 +296,7 @@ civicsamadhaan/
     ├── test_users_repository.py  queries
     ├── test_models.py            schema, constraints, seed rows, relationships
     ├── test_grievance_history_concurrency.py  row lock, two connections
+    ├── test_grievance_assignment_concurrency.py  assignment lock, two connections
     ├── test_mapper_registry.py   every model is registered on every startup path
     ├── test_login_throttle.py    limiter unit tests
     ├── api/test_health.py
@@ -297,6 +306,8 @@ civicsamadhaan/
     ├── api/test_guards.py
     ├── api/test_grievances.py
     ├── api/test_grievance_history.py
+    ├── api/test_grievance_assignment.py
+    ├── api/test_grievance_queue.py
     └── scripts/test_create_user.py
 ```
 
@@ -351,6 +362,25 @@ The reporter and staff may read the list. Another citizen gets 404, not 403, so
 the endpoint does not reveal that the id exists. The list is not paged; a
 complaint has a few dozen changes at most.
 
+**Assign a complaint** — `PATCH /api/v1/grievances/{id}/assignment` → 200
+`GrievanceRead`. Officer or admin only. The body has both `department_id` and
+`assigned_officer_id`; both keys are required and either may be `null`. One call
+therefore assigns, reassigns or unassigns, and sending the same body twice
+changes nothing. The department must exist and be active (400
+`invalid_department`). The assignee must exist, be active and be an officer or an
+admin (400 `invalid_assignee`). The status does not change and no history row is
+written: the trail records status decisions only. The row is locked with
+`SELECT ... FOR UPDATE` first, so two officers assigning at the same moment take
+turns, and the response describes the row as it finally stands.
+
+**Officer queue** — `GET /api/v1/grievances/queue` → 200 `GrievanceList`.
+Officer or admin only. All filters are optional and can be combined: `status`
+(a code; an unknown code is 400 `invalid_status`, the same answer a status change
+gives), `department_id` (an id nobody recognises matches nothing and returns an
+empty page), `unassigned` (`true` or `false`), plus `limit` (1–100, default 20)
+and `offset`. Sorted by `created_at DESC, id DESC`, newest first. Every officer
+may see every complaint; there is no per-officer restriction yet.
+
 ### 4.2 Other delivered pieces
 
 - **Health probes.** `/live` never touches the database. `/ready` checks Postgres
@@ -362,10 +392,10 @@ complaint has a few dozen changes at most.
   uses deterministic UUIDs so a re-created database looks identical.
 - **Docker.** Two-stage image, non-root user, `pg_isready` healthcheck on the
   database, liveness probe on the API.
-- **Tests.** 209 test cases, all passing. Every test runs against real PostgreSQL
+- **Tests.** 236 test cases, all passing. Every test runs against real PostgreSQL
   inside a transaction that is rolled back, so tests cannot see each other's rows.
-  Three concurrency tests use two separate connections, because a row lock only
-  blocks another transaction.
+  Four concurrency tests use two separate connections, because a row lock only
+  blocks another transaction: three for a status change, one for an assignment.
 - **Docs.** README covers setup, endpoints, error codes, settings, and curl
   examples for every route.
 
@@ -376,15 +406,18 @@ Last full run:
 | Check | Result |
 | --- | --- |
 | `ruff check .` | pass |
-| `ruff format --check .` | pass, 66 files |
-| `mypy app` | pass, 37 source files |
-| `pytest -q -W error::Warning` | 209 passed |
+| `ruff format --check .` | pass, 71 files |
+| `mypy app` | pass, 38 source files |
+| `pytest -q -W error::Warning` | 236 passed |
 | `alembic heads` | `c5d2e81f6a37 (head)` |
 | Live HTTP run | register 201, login 200, create 201, bad-field 422, citizen PATCH 403, officer PATCH 200, repeat 200 with unchanged timestamp, bad status 400 |
 | Zip | integrity OK |
 
 Not verified, and why:
 
+- **The two Milestone 2 routes against a running server.** The local server was
+  started before those routes existed, so they were exercised by the API tests
+  only, not by a live HTTP run. Restart the server before trying them by hand.
 - **Docker build and compose.** The sandbox has no Docker binary and no permission
   to install one. The Dockerfile and compose file are unbuilt. Build them locally
   before trusting them.
@@ -397,27 +430,29 @@ Not verified, and why:
 
 Ordered by what blocks a pilot.
 
-1. **No assignment.** `department_id` and `assigned_officer_id` exist and are
-   always NULL. No route sets them, so every complaint stays unassigned.
-2. **No officer queue.** Officers can change any complaint's status but cannot
-   list complaints. There is no way to find the complaint that needs work, except
-   by guessing an id.
-3. **No transition rules.** Any existing status can be set from any other,
+1. **No transition rules.** Any existing status can be set from any other,
    including backwards out of `resolved`. The allowed moves are city policy and
-   were deliberately left undecided rather than guessed.
+   were deliberately left undecided rather than guessed. Assignment does not
+   change the status either, so a complaint can be assigned while it still reads
+   `submitted`.
+2. **Assignment is not recorded.** Who assigned a complaint, to whom, and when,
+   leaves no trace. The history table holds status decisions only, and no
+   separate audit table exists yet.
+3. **Any officer may assign any complaint.** There is no department scoping, no
+   "take from the queue" claim and no rule that only the owner may work it.
 4. **No AI triage.** The product's headline feature does not exist. No queue, no
    worker, no model, no `pgvector` extension.
 5. **No notifications.** A citizen has to poll the list to learn about a change.
 6. **No attachments or location.** A pothole complaint has no photo and no
    coordinates.
 7. **No staff or department management over HTTP.** New officers need shell
-   access. Departments have a model but no endpoints, so a deployment cannot add
-   its own.
+   access. Departments have a model and a repository but no endpoints, so a
+   deployment cannot add its own.
 8. **No token revocation and no refresh.** A token works until it expires, even
    after logout (there is no logout). Thirty minutes is the only limit on a stolen
    token.
 9. **No password reset.** A user who forgets a password cannot recover the
-    account.
+   account.
 10. **The client address behind a proxy is wrong.** `request.client.host` is the
     proxy's address, so every user would share one rate-limit budget. Reading
     `X-Forwarded-For` without a configured trusted-proxy list would be worse:
@@ -466,6 +501,11 @@ Ordered by what blocks a pilot.
 | History row in the same transaction as the change | Either both rows exist or neither does; a failed change leaves no history | The history write cannot be retried on its own |
 | `SELECT FOR UPDATE` on the grievance row | Without a lock two officers read the same old status, so one history row would be wrong | The change holds a row lock until commit, so the transaction must stay short |
 | `FOR UPDATE` query without a join | A locked join returned NULL status columns after the lock wait (see 6.5) | The service reads the status in a second, small query |
+| Assignment body states both fields | One call assigns, reassigns and unassigns; a repeat is harmless | The client must send both keys, so `{}` is a 422 |
+| Assignment writes no history row | The trail records status decisions; routing work elsewhere is a different fact | Who assigned what, and when, is not recorded yet |
+| Assignment takes the same row lock | Two officers assigning at once take turns, so each response describes a settled row | The assignment transaction must stay short |
+| One `STAFF_ROLES` constant | The status route, the queue route and the assignee check cannot drift apart | A new staff role needs one edit, not three |
+| Queue is a route of its own | It has no reporter filter, so no query parameter can widen the citizen list | One more route and service method to keep in step |
 
 ### 6.2 Runtime and development dependencies
 
@@ -588,14 +628,23 @@ and timestamps.
 - ~~Acceptance: a citizen can see every change to their complaint, with who and
   when; a failed status change writes no history.~~
 
-### Milestone 2 — Assignment and the officer queue
+### Milestone 2 — Assignment and the officer queue (done)
 
-- `PATCH /grievances/{id}/assignment` (officer or admin): department and officer.
-- `GET /grievances/queue` for staff: filters (status, department, unassigned),
-  paging, newest first. This is why the citizen list keeps its own route.
-- Validate that the chosen officer has the `officer` role and is active.
-- Acceptance: an officer can find unassigned complaints and take one; a citizen
-  still sees only their own.
+Done on branch `milestone-2-assignment-queue`, commit `93592f0`, with no new
+migration: the columns were already in `4a50f525c0e7`, so this milestone is code
+and tests only. Differences from the plan below: the assignee may be an `admin`
+as well as an `officer`, and an assignment writes no history row and leaves the
+status alone, because both were decisions for milestone 3.
+
+- ~~`PATCH /grievances/{id}/assignment` (officer or admin): department and officer.~~
+  Both keys are required and nullable, so the same call assigns, reassigns and
+  unassigns. An unknown or inactive department is 400 `invalid_department`; an
+  unknown, inactive or non-staff user is 400 `invalid_assignee`.
+- ~~`GET /grievances/queue` for staff: filters (status, department, unassigned),
+  paging, newest first. This is why the citizen list keeps its own route.~~
+- ~~Validate that the chosen officer has the `officer` role and is active.~~
+- ~~Acceptance: an officer can find unassigned complaints and take one; a citizen
+  still sees only their own.~~
 
 ### Milestone 3 — Workflow rules
 
@@ -653,7 +702,9 @@ and timestamps.
 3. Run `ruff check .`, `mypy app`, `pytest`. All three must pass before any change.
 4. Open `/docs`, register a user, log in with the Authorize button, file a
    complaint, list it.
-5. Create an officer with the CLI, log in as that officer, change the status.
+5. Create an officer with the CLI, log in as that officer, change the status,
+   list `/api/v1/grievances/queue`, and assign the complaint to a department and
+   to that officer.
 6. Read `app/modules/grievances/service.py` and `app/api/deps.py`. Those two files
    explain most of the system's policy.
 7. Read `tests/conftest.py` before writing a test. The transaction rollback rule
@@ -662,9 +713,9 @@ and timestamps.
 ## Appendix B — Repository state
 
 - Version 0.1.0. Git is in use: the verified baseline is commit `a014014` on
-  `main`. Milestone 1 sits on branch `milestone-1-status-history` and is not yet
-  committed. Nothing is pushed.
-- 209 test cases, all green at handoff.
-- Migration head: `c5d2e81f6a37`.
+  `main`. Milestone 1 is `71fe7e6` on `milestone-1-status-history`. Milestone 2
+  is `93592f0` on `milestone-2-assignment-queue`. Nothing is pushed.
+- 236 test cases, all green at handoff.
+- Migration head: `c5d2e81f6a37`. Milestone 2 added no migration.
 - The zip holds the whole project: source, tests, migrations, Docker files,
   README and this document. It excludes `.venv`, caches and `.env`.
