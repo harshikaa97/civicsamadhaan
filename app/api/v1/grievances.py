@@ -17,6 +17,7 @@ from app.api.deps import CurrentUserDep, require_roles
 from app.db.session import get_db
 from app.modules.grievances.models import Grievance
 from app.modules.grievances.schemas import (
+    GrievanceAssignmentUpdate,
     GrievanceCreate,
     GrievanceHistoryEntry,
     GrievanceHistoryList,
@@ -93,6 +94,59 @@ async def list_my_grievances(
     )
 
 
+@router.get(
+    "/queue",
+    response_model=GrievanceList,
+    summary="Officer queue: every complaint, filtered (officer or admin)",
+    responses={
+        400: {"description": "Unknown status code"},
+        401: {"description": "Missing, invalid or expired token"},
+        403: {"description": "Signed in, but not an officer or admin"},
+    },
+)
+async def read_grievance_queue(
+    _staff: StaffDep,
+    service: GrievanceServiceDep,
+    status_code: Annotated[
+        str | None,
+        Query(
+            alias="status",
+            min_length=1,
+            max_length=32,
+            description="Only complaints in this status code",
+        ),
+    ] = None,
+    department_id: Annotated[
+        uuid.UUID | None,
+        Query(description="Only complaints routed to this department"),
+    ] = None,
+    unassigned: Annotated[
+        bool | None,
+        Query(description="true: no officer yet; false: an officer has it"),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=100, description="Page size")] = 20,
+    offset: Annotated[int, Query(ge=0, description="Rows to skip")] = 0,
+) -> GrievanceList:
+    """List complaints for staff, newest first, with optional filters.
+
+    This is why the citizen list keeps its own route: the queue has no reporter
+    filter, so it must not be reachable by adding a query parameter to that one.
+    Every filter is optional; sending none returns every complaint.
+    """
+    items = await service.list_queue(
+        status_code=status_code,
+        department_id=department_id,
+        unassigned=unassigned,
+        limit=limit,
+        offset=offset,
+    )
+    return GrievanceList(
+        items=[GrievanceRead.model_validate(item) for item in items],
+        limit=limit,
+        offset=offset,
+    )
+
+
 @router.patch(
     "/{grievance_id}/status",
     response_model=GrievanceRead,
@@ -125,6 +179,32 @@ async def update_grievance_status(
         status_code=payload.status,
         actor=officer,
     )
+
+
+@router.patch(
+    "/{grievance_id}/assignment",
+    response_model=GrievanceRead,
+    summary="Assign a complaint's department and officer (officer or admin)",
+    responses={
+        400: {"description": "Unknown or inactive department, or assignee is not staff"},
+        401: {"description": "Missing, invalid or expired token"},
+        403: {"description": "Signed in, but not an officer or admin"},
+        404: {"description": "No grievance with that id"},
+    },
+)
+async def assign_grievance(
+    grievance_id: uuid.UUID,
+    payload: GrievanceAssignmentUpdate,
+    _staff: StaffDep,
+    service: GrievanceServiceDep,
+) -> Grievance:
+    """Set who owns a complaint: its department and its officer.
+
+    Restricted to staff by the role guard. The body states both values, so the
+    same call assigns, reassigns and unassigns; ``null`` clears a field. The
+    status is not touched — that is a separate decision with its own route.
+    """
+    return await service.assign(grievance_id=grievance_id, payload=payload)
 
 
 @router.get(

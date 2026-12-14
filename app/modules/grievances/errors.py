@@ -50,4 +50,44 @@ class InvalidStatusError(AppError):
         self.invalid_status = status_code
 
 
-__all__ = ["GrievanceNotFoundError", "InvalidStatusError"]
+class InvalidDepartmentError(AppError):
+    """400 — the department does not exist, or is retired.
+
+    A body field that names a real table row, like a status code, cannot be
+    checked by Pydantic, so it is a 400 rather than a 422. The two cases —
+    unknown and inactive — share one code on purpose: from the caller's side the
+    department is simply not available for new work, and saying which one it is
+    would describe rows they cannot see.
+    """
+
+    status_code = 400
+    code = "invalid_department"
+    default_message = "Unknown or inactive department."
+
+    def __init__(self, department_id: uuid.UUID) -> None:
+        super().__init__(f"Department {department_id} does not exist or is inactive.")
+        self.department_id = department_id
+
+
+class InvalidAssigneeError(AppError):
+    """400 — the chosen user cannot be assigned a complaint.
+
+    One code for three reasons (no such user, deactivated account, not staff):
+    the caller is allowed to know that the id is not assignable, not why.
+    """
+
+    status_code = 400
+    code = "invalid_assignee"
+    default_message = "User is not an active officer or admin."
+
+    def __init__(self, user_id: uuid.UUID) -> None:
+        super().__init__(f"User {user_id} is not an active officer or admin.")
+        self.user_id = user_id
+
+
+__all__ = [
+    "GrievanceNotFoundError",
+    "InvalidAssigneeError",
+    "InvalidDepartmentError",
+    "InvalidStatusError",
+]

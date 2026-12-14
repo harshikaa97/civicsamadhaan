@@ -62,6 +62,24 @@ class GrievanceStatusUpdate(BaseModel):
     ]
 
 
+class GrievanceAssignmentUpdate(BaseModel):
+    """Body of ``PATCH /grievances/{id}/assignment``.
+
+    Both keys are required and may be ``null``. That makes the body a full
+    statement of who owns the complaint and where it belongs: sending it twice
+    gives the same result, and there is no "field omitted" case to guess at.
+    ``null`` means "no department" or "no officer" — an unassignment.
+
+    Ids only. The display names of the department and the officer are not
+    accepted from the client, because the server already knows them.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    department_id: uuid.UUID | None
+    assigned_officer_id: uuid.UUID | None
+
+
 class GrievanceRead(BaseModel):
     """A grievance as the API returns it.
 
@@ -148,6 +166,7 @@ class GrievanceHistoryList(BaseModel):
 
 
 __all__ = [
+    "GrievanceAssignmentUpdate",
     "GrievanceCreate",
     "GrievanceHistoryEntry",
     "GrievanceHistoryList",

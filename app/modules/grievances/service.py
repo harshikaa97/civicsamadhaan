@@ -17,15 +17,26 @@ import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.grievances.errors import GrievanceNotFoundError, InvalidStatusError
+from app.modules.departments.repository import DepartmentRepository
+from app.modules.grievances.errors import (
+    GrievanceNotFoundError,
+    InvalidAssigneeError,
+    InvalidDepartmentError,
+    InvalidStatusError,
+)
 from app.modules.grievances.models import Grievance, GrievanceStatusHistory
 from app.modules.grievances.repository import GrievanceRepository
-from app.modules.grievances.schemas import GrievanceCreate
+from app.modules.grievances.schemas import GrievanceAssignmentUpdate, GrievanceCreate
 from app.modules.users.models import User, UserRole
+from app.modules.users.repository import UserRepository
 
 # Every new complaint starts here. Named once, so the status filter in reports
 # and this default cannot drift apart.
 DEFAULT_STATUS_CODE = "submitted"
+
+# The roles that own workflow work: they may change a status, assign a complaint
+# and read any timeline. Named once so the four checks cannot drift apart.
+STAFF_ROLES = (UserRole.OFFICER, UserRole.ADMIN)
 
 
 class GrievanceService:
@@ -34,6 +45,8 @@ class GrievanceService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
         self._grievances = GrievanceRepository(session)
+        self._departments = DepartmentRepository(session)
+        self._users = UserRepository(session)
 
     async def create(self, *, reporter: User, payload: GrievanceCreate) -> Grievance:
         """File a complaint on behalf of the signed-in user.
@@ -152,6 +165,106 @@ class GrievanceService:
         assert refreshed is not None  # the row was there a statement ago
         return refreshed
 
+    async def list_queue(
+        self,
+        *,
+        status_code: str | None,
+        department_id: uuid.UUID | None,
+        unassigned: bool | None,
+        limit: int,
+        offset: int,
+    ) -> list[Grievance]:
+        """Every complaint, filtered for the officer queue.
+
+        The status filter is a code from the client, so it is checked against the
+        status table first: a code that does not exist gets the same 400 as a bad
+        status change, which tells the caller what the valid codes are.
+
+        A department id is used as-is. An id nobody recognises matches no rows,
+        and an empty page is a better answer than an error for a filter — unlike
+        an assignment, where a wrong id would write a reference that cannot work.
+
+        There is no per-officer restriction: every officer may see and act on
+        every complaint until assignment rules and department scoping are decided.
+        """
+        status_id = None
+        if status_code is not None:
+            status = await self._grievances.get_status_by_code(status_code)
+            if status is None:
+                raise InvalidStatusError(status_code, await self._grievances.list_status_codes())
+            status_id = status.id
+
+        return await self._grievances.list_queue(
+            status_id=status_id,
+            department_id=department_id,
+            unassigned=unassigned,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def assign(
+        self,
+        *,
+        grievance_id: uuid.UUID,
+        payload: GrievanceAssignmentUpdate,
+    ) -> Grievance:
+        """Set the department and the officer that own a complaint.
+
+        The body states both values, so this one method covers assignment,
+        reassignment and unassignment. Nothing is recorded in the status history:
+        that table is the trail of status decisions, and moving work to a
+        department is a different fact. Editing the complaint's words is not the
+        same decision either, which is why the body has only these two fields.
+
+        The row is locked first, like a status change, so two officers assigning
+        at once take turns and the response describes a settled row. The lock
+        also means the department and officer checks happen against a complaint
+        that cannot change under them.
+
+        The status is left alone. Turning an assignment into ``assigned`` is a
+        transition rule, and those are policy for milestone 3.
+        """
+        grievance = await self._grievances.get_for_update(grievance_id)
+        if grievance is None:
+            raise GrievanceNotFoundError(grievance_id)
+
+        # Retired departments keep their old complaints but take no new work, so
+        # the check asks for an *active* one.
+        if payload.department_id is not None:
+            department = await self._departments.get_active_by_id(payload.department_id)
+            if department is None:
+                raise InvalidDepartmentError(payload.department_id)
+
+        # The assignee has to be somebody who can act on a complaint. A citizen
+        # id here would create work nobody can see.
+        if payload.assigned_officer_id is not None:
+            officer = await self._users.get_by_id(payload.assigned_officer_id)
+            if officer is None or not officer.is_active or officer.role not in STAFF_ROLES:
+                raise InvalidAssigneeError(payload.assigned_officer_id)
+
+        if (
+            grievance.department_id == payload.department_id
+            and grievance.assigned_officer_id == payload.assigned_officer_id
+        ):
+            # Nothing to write. The lock is released when the request session
+            # closes, and the row is re-read because the locked object carries no
+            # relationships to serialise.
+            unchanged = await self._grievances.get(grievance_id)
+            assert unchanged is not None  # the row was locked a statement ago
+            return unchanged
+
+        # By id, not by relationship: assigning the relationship would make
+        # SQLAlchemy load the other side to keep both in sync, inside async code.
+        grievance.department_id = payload.department_id
+        grievance.assigned_officer_id = payload.assigned_officer_id
+        await self._session.commit()
+
+        # ``updated_at`` is set by the database, so the ORM value is stale after
+        # the UPDATE; re-reading returns the row the response needs.
+        refreshed = await self._grievances.get(grievance_id)
+        assert refreshed is not None  # the row was there a statement ago
+        return refreshed
+
     async def list_history(
         self,
         *,
@@ -180,7 +293,7 @@ class GrievanceService:
         comes from the database row the token was resolved against, so a token
         that claims ``officer`` does not widen this.
         """
-        return viewer.role in (UserRole.OFFICER, UserRole.ADMIN) or viewer.id == reporter_id
+        return viewer.role in STAFF_ROLES or viewer.id == reporter_id
 
 
-__all__ = ["DEFAULT_STATUS_CODE", "GrievanceService"]
+__all__ = ["DEFAULT_STATUS_CODE", "STAFF_ROLES", "GrievanceService"]

@@ -5,11 +5,12 @@ AI-powered civic grievance management platform — backend.
 FastAPI · SQLAlchemy 2.0 (async) · PostgreSQL · Alembic · Pydantic Settings
 
 This repository currently contains the **backend foundation, user
-authentication and the first grievance endpoints**: configuration, database
+authentication and the grievance workflow endpoints**: configuration, database
 layer, migrations, health endpoints, registration, JWT login, the token/role
-guards, filing a complaint, listing your own complaints, and changing a
-complaint's status as staff. The AI triage pipeline, status history and the
-frontend are not built yet.
+guards, filing a complaint, listing your own complaints, changing a complaint's
+status as staff, the status history, assignment to a department and an officer,
+and the officer queue. The AI triage pipeline, notifications and the frontend
+are not built yet.
 
 New to the project? Read [HANDOFF.md](HANDOFF.md) first: it covers
 requirements, architecture, what works, what does not, and the roadmap.
@@ -174,6 +175,8 @@ curl localhost:8000/api/v1/auth/me -H "Authorization: Bearer $TOKEN"
 | `/api/v1/grievances` | GET | signed-in user | list **your own** complaints, newest first |
 | `/api/v1/grievances/{id}/status` | PATCH | `officer`, `admin` | change a complaint's status |
 | `/api/v1/grievances/{id}/history` | GET | reporter, `officer`, `admin` | the complaint's status history |
+| `/api/v1/grievances/{id}/assignment` | PATCH | `officer`, `admin` | set the department and the officer |
+| `/api/v1/grievances/queue` | GET | `officer`, `admin` | every complaint, with filters |
 
 File a complaint with a title and a description, and nothing else:
 
@@ -204,6 +207,8 @@ route, and the row has a `created_at` but no `updated_at`.
 | Status | Code | Meaning |
 | --- | --- | --- |
 | 400 | `invalid_status` | the status code does not exist; the message lists the valid ones |
+| 400 | `invalid_department` | the department does not exist, or is inactive |
+| 400 | `invalid_assignee` | the user does not exist, is inactive, or is a citizen |
 | 401 | `not_authenticated` | no usable token |
 | 403 | `permission_denied` | signed in, but not an officer or admin |
 | 404 | `not_found` | no complaint with that id |
@@ -246,6 +251,51 @@ names a real complaint.
 
 ```bash
 curl localhost:8000/api/v1/grievances/<id>/history -H "Authorization: Bearer $TOKEN"
+```
+
+### Assignment
+
+`PATCH /api/v1/grievances/{id}/assignment` says who owns a complaint. Both keys
+are required and may be `null`, so one call assigns, reassigns and unassigns:
+
+```json
+{"department_id": "<uuid>", "assigned_officer_id": "<uuid>"}
+```
+
+- The department must exist and be active. Retired departments keep their old
+  complaints but take no new work.
+- The assignee must be an active `officer` or `admin`. A citizen cannot be
+  assigned, because work assigned to a citizen is work nobody can see.
+- The status is **not** changed. Turning an assignment into `assigned` is a
+  transition rule, and those are not decided yet.
+- No history entry is written: that trail records status decisions.
+- Sending the same values twice answers 200 and writes nothing.
+
+```bash
+curl -X PATCH localhost:8000/api/v1/grievances/<id>/assignment \
+  -H "Authorization: Bearer $OFFICER_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"department_id":"<department-uuid>","assigned_officer_id":"<officer-uuid>"}'
+```
+
+### Officer queue
+
+`GET /api/v1/grievances/queue` returns every complaint, newest first. It is for
+staff only: the citizen list keeps its own route, so a query parameter cannot
+widen "my complaints" into everybody's.
+
+| Query parameter | Meaning |
+| --- | --- |
+| `status` | only this status code; an unknown code is a 400 |
+| `department_id` | only this department; an unknown id returns an empty page |
+| `unassigned` | `true`: no officer yet; `false`: an officer has it |
+| `limit`, `offset` | paging, as on the citizen list |
+
+The response is `{"items": [...], "limit": 20, "offset": 0}`, with the same
+complaint shape as `POST /grievances`.
+
+```bash
+curl "localhost:8000/api/v1/grievances/queue?status=submitted&unassigned=true" \
+  -H "Authorization: Bearer $OFFICER_TOKEN"
 ```
 
 Changing the status needs an officer or admin account; create one with

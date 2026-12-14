@@ -99,6 +99,45 @@ class GrievanceRepository:
         result = await self._session.execute(statement)
         return list(result.scalars().all())
 
+    async def list_queue(
+        self,
+        *,
+        status_id: uuid.UUID | None,
+        department_id: uuid.UUID | None,
+        unassigned: bool | None,
+        limit: int,
+        offset: int,
+    ) -> list[Grievance]:
+        """One page of every complaint, narrowed by the filters that were sent.
+
+        Staff only: the route enforces that, and this method has no reporter
+        filter to widen. A ``None`` filter means "do not narrow on this"; an
+        unknown ``department_id`` simply matches nothing, which is the honest
+        answer for a filter rather than an error.
+
+        Same ordering rule as the citizen list — ``created_at DESC`` with the id
+        as tiebreaker — so paging cannot repeat a row when timestamps collide.
+        ``status`` is eager-loaded because the response schema reads it.
+        """
+        statement = select(Grievance).options(joinedload(Grievance.status))
+
+        if status_id is not None:
+            statement = statement.where(Grievance.status_id == status_id)
+        if department_id is not None:
+            statement = statement.where(Grievance.department_id == department_id)
+        if unassigned is True:
+            statement = statement.where(Grievance.assigned_officer_id.is_(None))
+        elif unassigned is False:
+            statement = statement.where(Grievance.assigned_officer_id.is_not(None))
+
+        statement = (
+            statement.order_by(Grievance.created_at.desc(), Grievance.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        result = await self._session.execute(statement)
+        return list(result.scalars().all())
+
     async def create(
         self,
         *,
