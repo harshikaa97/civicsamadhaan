@@ -1,0 +1,125 @@
+"""Grievance endpoints.
+
+The endpoint layer stays thin: parse, delegate, return. Authorisation is
+declared here with ``CurrentUserDep`` and ``require_roles``, because it is a
+property of the route — who may call this URL — not of the business rule.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import CurrentUserDep, require_roles
+from app.db.session import get_db
+from app.modules.grievances.models import Grievance
+from app.modules.grievances.schemas import (
+    GrievanceCreate,
+    GrievanceList,
+    GrievanceRead,
+    GrievanceStatusUpdate,
+)
+from app.modules.grievances.service import GrievanceService
+from app.modules.users.models import User, UserRole
+
+router = APIRouter(prefix="/grievances", tags=["grievances"])
+
+
+def get_grievance_service(
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> GrievanceService:
+    """Build the service for one request, so tests can override it."""
+    return GrievanceService(session)
+
+
+GrievanceServiceDep = Annotated[GrievanceService, Depends(get_grievance_service)]
+
+# The first real use of the role guard. Officers and admins may change a status;
+# everyone else is authenticated but not allowed.
+StaffDep = Annotated[User, Depends(require_roles(UserRole.OFFICER, UserRole.ADMIN))]
+
+
+@router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+    response_model=GrievanceRead,
+    summary="File a complaint",
+    responses={
+        401: {"description": "Missing, invalid or expired token"},
+        422: {"description": "Request validation failed"},
+    },
+)
+async def create_grievance(
+    payload: GrievanceCreate,
+    user: CurrentUserDep,
+    service: GrievanceServiceDep,
+) -> Grievance:
+    """File a complaint as the signed-in user.
+
+    Any authenticated account may file one; an officer is also a resident. The
+    reporter is taken from the token and the status is always ``submitted``, so
+    neither can be chosen by the client.
+    """
+    return await service.create(reporter=user, payload=payload)
+
+
+@router.get(
+    "",
+    response_model=GrievanceList,
+    summary="List your own complaints",
+    responses={401: {"description": "Missing, invalid or expired token"}},
+)
+async def list_my_grievances(
+    user: CurrentUserDep,
+    service: GrievanceServiceDep,
+    limit: Annotated[int, Query(ge=1, le=100, description="Page size")] = 20,
+    offset: Annotated[int, Query(ge=0, description="Rows to skip")] = 0,
+) -> GrievanceList:
+    """Return one page of complaints filed by the caller, newest first.
+
+    The filter is the caller's own id, so this route never returns another
+    person's complaint, whatever the query string says.
+    """
+    items = await service.list_mine(reporter=user, limit=limit, offset=offset)
+    return GrievanceList(
+        items=[GrievanceRead.model_validate(item) for item in items],
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.patch(
+    "/{grievance_id}/status",
+    response_model=GrievanceRead,
+    summary="Change a complaint's status (officer or admin)",
+    responses={
+        400: {"description": "Unknown status code"},
+        401: {"description": "Missing, invalid or expired token"},
+        403: {"description": "Signed in, but not an officer or admin"},
+        404: {"description": "No grievance with that id"},
+    },
+)
+async def update_grievance_status(
+    grievance_id: uuid.UUID,
+    payload: GrievanceStatusUpdate,
+    _officer: StaffDep,
+    service: GrievanceServiceDep,
+) -> Grievance:
+    """Move a complaint to another status.
+
+    Restricted to officers and admins by the role guard, which reads the role
+    from the database row — a token that claims ``officer`` does not help a
+    citizen. Setting the status it already has succeeds without changing
+    anything, so a retried request is safe.
+
+    The officer is not recorded yet: only ``updated_at`` moves. A status history
+    table is the next milestone; "who closed my complaint?" must be answerable
+    before this goes live.
+    """
+    # The user is not passed down: the guard is the whole permission check, and
+    # the service needs no actor until status history exists. The underscore
+    # keeps that visible instead of looking like a forgotten parameter.
+    return await service.update_status(grievance_id=grievance_id, status_code=payload.status)

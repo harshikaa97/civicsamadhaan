@@ -18,6 +18,7 @@ from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
+from app.db.models import load_all_models
 from app.db.session import dispose_engine
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
+    # Must happen before the first query: relationships are resolved by class
+    # name at mapper-configuration time, so every model module has to be imported
+    # or the first SELECT fails with "failed to locate a name".
+    load_all_models()
+
     settings = settings or get_settings()
     configure_logging(settings)
 

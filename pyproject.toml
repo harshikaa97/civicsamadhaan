@@ -15,6 +15,12 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0.36,<2.1",
     "asyncpg>=0.30",
     "alembic>=1.14",
+    "pwdlib[argon2]>=0.2.1",
+    "PyJWT>=2.9",
+    # Required by Pydantic's EmailStr; Pydantic raises at import time without it.
+    "email-validator>=2.2",
+    # Required by FastAPI to parse form-encoded bodies (the OAuth2 login form).
+    "python-multipart>=0.0.12",
 ]
 
 [project.optional-dependencies]
@@ -22,7 +28,9 @@ dev = [
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
     "httpx>=0.28",
-    "testcontainers[postgres]>=4.9",
+    # Community modules now live at ``testcontainers.community.*``; the old
+    # ``testcontainers.postgres`` import is a deprecated shim.
+    "testcontainers[postgres]>=4.14",
     "ruff>=0.8",
     "mypy>=1.13",
 ]

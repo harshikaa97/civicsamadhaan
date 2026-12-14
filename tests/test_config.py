@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from app.core.config import Settings, get_settings
 
 VALID_URL = "postgresql+asyncpg://civic:hunter2@localhost:5432/civicsamadhaan"
+TEST_JWT_SECRET = "test-only-jwt-secret-key-0123456789abcdef"
 
 # Every variable these settings read. Cleared before each test so results do not
 # depend on the developer's .env or on the shell that launched pytest.
@@ -28,6 +29,9 @@ _MANAGED_VARS = (
     "POSTGRES_DB",
     "POSTGRES_HOST",
     "POSTGRES_PORT",
+    "JWT_SECRET_KEY",
+    "JWT_ALGORITHM",
+    "ACCESS_TOKEN_EXPIRE_MINUTES",
 )
 
 
@@ -35,6 +39,9 @@ _MANAGED_VARS = (
 def clean_settings_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in _MANAGED_VARS:
         monkeypatch.delenv(name, raising=False)
+    # A valid signing key is supplied for every test, so each case states its
+    # own inputs instead of inheriting the developer's environment.
+    monkeypatch.setenv("JWT_SECRET_KEY", TEST_JWT_SECRET)
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -63,6 +70,43 @@ def test_database_url_is_required() -> None:
         make_settings()
 
     assert "database_url" in str(exc_info.value)
+
+
+def test_jwt_secret_is_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("JWT_SECRET_KEY")
+
+    with pytest.raises(ValidationError) as exc_info:
+        make_settings(database_url=VALID_URL)
+
+    assert "jwt_secret_key" in str(exc_info.value)
+
+
+def test_short_jwt_secret_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(database_url=VALID_URL, jwt_secret_key="too-short")
+
+
+def test_placeholder_jwt_secret_is_rejected() -> None:
+    """Copying the .env.example value must fail loudly, not sign real tokens."""
+    with pytest.raises(ValidationError) as exc_info:
+        make_settings(
+            database_url=VALID_URL,
+            jwt_secret_key="dev-only-placeholder-change-this-0123456789abcdef",
+        )
+
+    assert "placeholder" in str(exc_info.value)
+
+
+def test_token_lifetime_defaults_to_thirty_minutes() -> None:
+    settings = make_settings(database_url=VALID_URL)
+
+    assert settings.access_token_expire_minutes == 30
+    assert settings.jwt_algorithm == "HS256"
+
+
+def test_absurd_token_lifetime_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        make_settings(database_url=VALID_URL, access_token_expire_minutes=60 * 24 * 365)
 
 
 def test_sync_database_url_is_rejected_with_a_helpful_message() -> None:
@@ -134,6 +178,7 @@ def test_password_is_not_exposed_by_repr() -> None:
     text = repr(settings)
     assert "hunter2" not in text
     assert "change-me" not in text
+    assert TEST_JWT_SECRET not in text
 
 
 def test_get_settings_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
