@@ -1,13 +1,14 @@
-"""Database access for grievances and their statuses.
+"""Database access for grievances, their statuses and their status history.
 
 Queries only, and it never commits — the service owns the transaction, as in
 every other module.
 
-Both read queries eager-load ``Grievance.status``. That is not a performance
-tweak: ``status`` is a lazy relationship, and touching a lazy relationship while
-FastAPI serialises the response raises ``MissingGreenlet``, because no async
-context is active at that point. Loading it with the row keeps the API layer
-free of database concerns.
+The read queries eager-load the relationships they need (``Grievance.status``,
+and the three links on a history row). That is not a performance tweak: those
+relationships are lazy, and touching a lazy relationship while FastAPI serialises
+the response raises ``MissingGreenlet``, because no async context is active at
+that point. Loading them with the row keeps the API layer free of database
+concerns.
 """
 
 from __future__ import annotations
@@ -18,11 +19,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
-from app.modules.grievances.models import Grievance, GrievanceStatus
+from app.modules.grievances.models import Grievance, GrievanceStatus, GrievanceStatusHistory
+from app.modules.users.models import User
 
 
 class GrievanceRepository:
-    """Reads and writes for ``grievances`` and its status lookup table."""
+    """Reads and writes for ``grievances``, its statuses and its status history."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -34,6 +36,40 @@ class GrievanceRepository:
             .options(joinedload(Grievance.status))
         )
         return await self._session.scalar(statement)
+
+    async def get_for_update(self, grievance_id: uuid.UUID) -> Grievance | None:
+        """Read a grievance and lock its row until the transaction ends.
+
+        Used by the one use case that must not interleave with itself: a status
+        change. Two officers updating the same complaint at the same time would
+        otherwise both read ``submitted`` and both write a history row starting
+        there, so the trail would say the complaint left a status that another
+        row says it also left. The lock makes the second request wait, and
+        PostgreSQL re-reads the row after the wait, so it builds on the first
+        officer's change instead of overwriting the knowledge of it.
+
+        **No eager loading, and so no join.** A ``FOR UPDATE`` query that also
+        joins is a trap: when this statement waits for another transaction and
+        then re-reads the row, PostgreSQL returned the joined status columns as
+        NULL in testing. ``grievance.status`` arrived empty and the history row
+        lost its ``from_status``. One plain row, locked, is all this method
+        promises; the caller loads the status it needs afterwards.
+
+        The lock is held until the service commits, so nothing slow may run in
+        between.
+        """
+        statement = select(Grievance).where(Grievance.id == grievance_id).with_for_update()
+        return await self._session.scalar(statement)
+
+    async def get_reporter_id(self, grievance_id: uuid.UUID) -> uuid.UUID | None:
+        """Who filed a complaint, or ``None`` if no such grievance exists.
+
+        A deliberately narrow query: answering "may this caller read it?" needs
+        one column, not the row and its status.
+        """
+        return await self._session.scalar(
+            select(Grievance.reporter_id).where(Grievance.id == grievance_id)
+        )
 
     async def list_for_reporter(
         self,
@@ -88,6 +124,15 @@ class GrievanceRepository:
         await self._session.flush()
         return grievance
 
+    async def get_status_by_id(self, status_id: uuid.UUID) -> GrievanceStatus | None:
+        """One status row by primary key.
+
+        Used to name the status a complaint is leaving. ``Session.get`` serves it
+        from the identity map when it is already loaded, which is the case for
+        the seeded statuses.
+        """
+        return await self._session.get(GrievanceStatus, status_id)
+
     async def get_status_by_code(self, code: str) -> GrievanceStatus | None:
         """Look up one status row by its stable code.
 
@@ -108,6 +153,57 @@ class GrievanceRepository:
             select(GrievanceStatus.code).order_by(GrievanceStatus.sort_order)
         )
         return list(result.scalars())
+
+    async def add_history(
+        self,
+        *,
+        grievance: Grievance,
+        from_status: GrievanceStatus | None,
+        to_status: GrievanceStatus,
+        changed_by: User,
+    ) -> GrievanceStatusHistory:
+        """Append one row to a grievance's timeline.
+
+        The caller passes the grievance and the statuses it already loaded, and
+        the ids are copied onto the new row directly. Assigning the relationships
+        instead would make SQLAlchemy consider loading ``grievance.history`` to
+        keep both sides in sync — a lazy load inside an async method.
+
+        ``flush`` not ``commit``: the row and the status change must land in the
+        same transaction, so a failed update cannot leave a history row behind.
+        """
+        entry = GrievanceStatusHistory(
+            grievance_id=grievance.id,
+            from_status_id=from_status.id if from_status is not None else None,
+            to_status_id=to_status.id,
+            changed_by_id=changed_by.id,
+        )
+        self._session.add(entry)
+        await self._session.flush()
+        return entry
+
+    async def list_history(self, grievance_id: uuid.UUID) -> list[GrievanceStatusHistory]:
+        """A grievance's timeline, newest first.
+
+        ``created_at`` alone is not a stable sort: two changes made in the same
+        millisecond could swap places between calls, and a client would show
+        them in a different order each reload. The id is the tiebreaker.
+        """
+        statement = (
+            select(GrievanceStatusHistory)
+            .where(GrievanceStatusHistory.grievance_id == grievance_id)
+            .options(
+                joinedload(GrievanceStatusHistory.from_status),
+                joinedload(GrievanceStatusHistory.to_status),
+                joinedload(GrievanceStatusHistory.changed_by),
+            )
+            .order_by(
+                GrievanceStatusHistory.created_at.desc(),
+                GrievanceStatusHistory.id.desc(),
+            )
+        )
+        result = await self._session.execute(statement)
+        return list(result.scalars().all())
 
 
 __all__ = ["GrievanceRepository"]

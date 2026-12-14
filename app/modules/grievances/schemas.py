@@ -102,8 +102,55 @@ class GrievanceList(BaseModel):
     offset: int
 
 
+class GrievanceHistoryEntry(BaseModel):
+    """One line of a complaint's timeline.
+
+    ``from_status`` is ``None`` on the first entry, which records the complaint
+    being filed rather than a change. Both status fields are flat strings built
+    with ``AliasPath``, for the same reason as ``GrievanceRead.status``: the ORM
+    object holds rows, the client should receive words.
+
+    ``changed_by_name`` is included so a citizen can read "resolved by Meera
+    Iyer" without a second request. Only the display name leaves the API — never
+    the email or the role of the officer.
+
+    The row has no ``updated_at``: history is append-only.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    from_status: str | None = Field(
+        default=None,
+        validation_alias=AliasPath("from_status", "code"),
+    )
+    from_status_label: str | None = Field(
+        default=None,
+        validation_alias=AliasPath("from_status", "label"),
+    )
+    to_status: str = Field(validation_alias=AliasPath("to_status", "code"))
+    to_status_label: str = Field(validation_alias=AliasPath("to_status", "label"))
+    changed_by_id: uuid.UUID
+    changed_by_name: str = Field(validation_alias=AliasPath("changed_by", "full_name"))
+    created_at: datetime
+
+
+class GrievanceHistoryList(BaseModel):
+    """A complaint's whole timeline, newest first.
+
+    Not paged: a status trail is short by nature, and splitting "who closed it"
+    across pages would make the one question this endpoint exists to answer
+    awkward. If a workflow ever produces hundreds of entries, this becomes a
+    paged response the same way ``GrievanceList`` did.
+    """
+
+    items: list[GrievanceHistoryEntry]
+
+
 __all__ = [
     "GrievanceCreate",
+    "GrievanceHistoryEntry",
+    "GrievanceHistoryList",
     "GrievanceList",
     "GrievanceRead",
     "GrievanceStatusUpdate",

@@ -173,6 +173,7 @@ curl localhost:8000/api/v1/auth/me -H "Authorization: Bearer $TOKEN"
 | `/api/v1/grievances` | POST | signed-in user | file a complaint |
 | `/api/v1/grievances` | GET | signed-in user | list **your own** complaints, newest first |
 | `/api/v1/grievances/{id}/status` | PATCH | `officer`, `admin` | change a complaint's status |
+| `/api/v1/grievances/{id}/history` | GET | reporter, `officer`, `admin` | the complaint's status history |
 
 File a complaint with a title and a description, and nothing else:
 
@@ -191,8 +192,14 @@ default 20) and `offset` (default 0). The response is
 Changing the status takes `{"status": "under_review"}` — the stable code, not
 the label. Any existing code is accepted; there are no transition rules yet, so
 the city's workflow has to be decided before that is added. Setting the status
-it already has answers **200** and changes nothing, so a retried request is safe.
-The officer is not recorded yet: only `updated_at` moves.
+it already has answers **200** and changes nothing, so a retried request is safe
+and adds no history entry.
+
+Every change is recorded in `grievance_status_history`: the status it left, the
+status it entered, who did it and when. Filing a complaint writes the first
+entry, with no previous status — so the trail answers "when was this filed?" as
+well as "who closed it?". History is append-only: there is no edit or delete
+route, and the row has a `created_at` but no `updated_at`.
 
 | Status | Code | Meaning |
 | --- | --- | --- |
@@ -211,6 +218,34 @@ curl localhost:8000/api/v1/grievances -H "Authorization: Bearer $TOKEN"
 curl -X PATCH localhost:8000/api/v1/grievances/<id>/status \
   -H "Authorization: Bearer $OFFICER_TOKEN" -H 'Content-Type: application/json' \
   -d '{"status":"under_review"}'
+```
+
+Read the history with `GET /api/v1/grievances/{id}/history`. The response is
+`{"items": [...]}`, newest first:
+
+```json
+{
+  "items": [
+    {
+      "id": "…",
+      "from_status": "submitted",
+      "from_status_label": "Submitted",
+      "to_status": "under_review",
+      "to_status_label": "Under review",
+      "changed_by_id": "…",
+      "changed_by_name": "Meera Iyer",
+      "created_at": "2026-12-14T10:15:00Z"
+    }
+  ]
+}
+```
+
+The reporter may read their own complaint, and officers or admins may read any.
+Anyone else gets **404 `not_found`**, not 403 — a 403 would confirm that the id
+names a real complaint.
+
+```bash
+curl localhost:8000/api/v1/grievances/<id>/history -H "Authorization: Bearer $TOKEN"
 ```
 
 Changing the status needs an officer or admin account; create one with

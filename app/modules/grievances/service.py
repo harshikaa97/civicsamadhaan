@@ -1,13 +1,14 @@
 """Grievance business logic.
 
-Three use cases, one per route. The service decides who is allowed to do what,
+Four use cases, one per route. The service decides who is allowed to do what,
 which values are accepted and when to commit; the router only parses and returns.
 
-No role checks live here. Authorisation is a request concern in this codebase —
-the route declares ``require_roles(...)`` and this layer receives a user that is
-already allowed to act. The one exception would be row-level ownership ("only
-the reporter may..."), which is a data question and would belong here; none of
-these three use cases needs it.
+Role checks do not live here. Authorisation is a request concern in this
+codebase — the route declares ``require_roles(...)`` and this layer receives a
+user that is already allowed to act. The exception is a **row-level** rule, such
+as "a citizen may read only their own complaint's timeline". That depends on the
+row, not on the token's role, so it belongs here: ``list_history`` decides it,
+and the route stays a plain reading of the caller.
 """
 
 from __future__ import annotations
@@ -17,10 +18,10 @@ import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.grievances.errors import GrievanceNotFoundError, InvalidStatusError
-from app.modules.grievances.models import Grievance
+from app.modules.grievances.models import Grievance, GrievanceStatusHistory
 from app.modules.grievances.repository import GrievanceRepository
 from app.modules.grievances.schemas import GrievanceCreate
-from app.modules.users.models import User
+from app.modules.users.models import User, UserRole
 
 # Every new complaint starts here. Named once, so the status filter in reports
 # and this default cannot drift apart.
@@ -59,6 +60,16 @@ class GrievanceService:
             reporter_id=reporter.id,
             status=status,
         )
+        # Filing is the first event in the timeline. Without this row, a
+        # complaint's history would begin with the first officer action, and
+        # "when was this filed, and by whom?" would be unanswerable from the
+        # trail. ``from_status`` is None: nothing preceded it.
+        await self._grievances.add_history(
+            grievance=grievance,
+            from_status=None,
+            to_status=status,
+            changed_by=reporter,
+        )
         await self._session.commit()
         return grievance
 
@@ -71,16 +82,32 @@ class GrievanceService:
         """
         return await self._grievances.list_for_reporter(reporter.id, limit=limit, offset=offset)
 
-    async def update_status(self, *, grievance_id: uuid.UUID, status_code: str) -> Grievance:
-        """Move a complaint to another status.
+    async def update_status(
+        self,
+        *,
+        grievance_id: uuid.UUID,
+        status_code: str,
+        actor: User,
+    ) -> Grievance:
+        """Move a complaint to another status, and record who did it.
 
         Deliberately unrestricted beyond "the code exists": there is no
         transition map yet, because the allowed moves are policy the city has to
         decide (may an officer reopen a closed complaint?). A map invented here
         would be a guess. What this method does guarantee is that the status
-        exists and that a repeat request is harmless.
+        exists, that a repeat request is harmless, and that the trail is true.
+
+        The row is locked (``get_for_update``) before anything else, so two
+        officers pressing at once take turns instead of both reading the same
+        starting status. The lock lasts until the commit below — the only work
+        inside it is a few statements against the same database.
+
+        Everything that decides the new history row is read *after* the lock:
+        the row itself, the status it leaves, and the status it enters. A value
+        read before the lock is exactly the stale value the lock exists to
+        avoid.
         """
-        grievance = await self._grievances.get(grievance_id)
+        grievance = await self._grievances.get_for_update(grievance_id)
         if grievance is None:
             raise GrievanceNotFoundError(grievance_id)
 
@@ -91,10 +118,29 @@ class GrievanceService:
         if grievance.status_id == status.id:
             # Idempotent: setting the current status is a successful no-op. A
             # retried request, or two officers picking the same status, must not
-            # fail. No write, so no commit either.
-            return grievance
+            # fail, and must not add a row that claims something happened. No
+            # write, so no commit either — the lock is released when the request
+            # session closes.
+            #
+            # Re-read before returning: the locked row carries no relationships,
+            # and building the response from it would touch the lazy ``status``
+            # in sync code and raise MissingGreenlet.
+            unchanged = await self._grievances.get(grievance_id)
+            assert unchanged is not None  # the row was locked a statement ago
+            return unchanged
 
+        # The status it is leaving, read after the lock so it cannot be stale.
+        # The foreign key guarantees the row exists, so a miss here is a broken
+        # database rather than a client error.
+        from_status = await self._grievances.get_status_by_id(grievance.status_id)
+        assert from_status is not None
         grievance.status = status
+        await self._grievances.add_history(
+            grievance=grievance,
+            from_status=from_status,
+            to_status=status,
+            changed_by=actor,
+        )
         await self._session.commit()
 
         # ``updated_at`` has ``onupdate=func.now()``, so its new value exists only
@@ -105,6 +151,36 @@ class GrievanceService:
         refreshed = await self._grievances.get(grievance_id)
         assert refreshed is not None  # the row was there a statement ago
         return refreshed
+
+    async def list_history(
+        self,
+        *,
+        grievance_id: uuid.UUID,
+        viewer: User,
+    ) -> list[GrievanceStatusHistory]:
+        """A complaint's timeline, as far as this caller may see it.
+
+        The rule is about the row, not the route: the reporter may read their own
+        complaint's history, officers and admins may read any. Everyone else gets
+        404, not 403, because 403 would confirm that the id names a real record —
+        information a caller who may not read the record has no business having.
+        """
+        reporter_id = await self._grievances.get_reporter_id(grievance_id)
+        if reporter_id is None or not self._may_read(viewer, reporter_id):
+            raise GrievanceNotFoundError(grievance_id)
+
+        return await self._grievances.list_history(grievance_id)
+
+    @staticmethod
+    def _may_read(viewer: User, reporter_id: uuid.UUID) -> bool:
+        """True if ``viewer`` may read the history of a complaint filed by
+        ``reporter_id``.
+
+        Staff see everything; a citizen sees only their own complaints. The role
+        comes from the database row the token was resolved against, so a token
+        that claims ``officer`` does not widen this.
+        """
+        return viewer.role in (UserRole.OFFICER, UserRole.ADMIN) or viewer.id == reporter_id
 
 
 __all__ = ["DEFAULT_STATUS_CODE", "GrievanceService"]

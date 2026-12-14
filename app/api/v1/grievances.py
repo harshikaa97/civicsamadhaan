@@ -18,6 +18,8 @@ from app.db.session import get_db
 from app.modules.grievances.models import Grievance
 from app.modules.grievances.schemas import (
     GrievanceCreate,
+    GrievanceHistoryEntry,
+    GrievanceHistoryList,
     GrievanceList,
     GrievanceRead,
     GrievanceStatusUpdate,
@@ -105,7 +107,7 @@ async def list_my_grievances(
 async def update_grievance_status(
     grievance_id: uuid.UUID,
     payload: GrievanceStatusUpdate,
-    _officer: StaffDep,
+    officer: StaffDep,
     service: GrievanceServiceDep,
 ) -> Grievance:
     """Move a complaint to another status.
@@ -113,13 +115,42 @@ async def update_grievance_status(
     Restricted to officers and admins by the role guard, which reads the role
     from the database row — a token that claims ``officer`` does not help a
     citizen. Setting the status it already has succeeds without changing
-    anything, so a retried request is safe.
+    anything, so a retried request is safe and adds nothing to the timeline.
 
-    The officer is not recorded yet: only ``updated_at`` moves. A status history
-    table is the next milestone; "who closed my complaint?" must be answerable
-    before this goes live.
+    The officer is passed down because the change is now attributed: one row is
+    appended to the status history, naming who made the decision.
     """
-    # The user is not passed down: the guard is the whole permission check, and
-    # the service needs no actor until status history exists. The underscore
-    # keeps that visible instead of looking like a forgotten parameter.
-    return await service.update_status(grievance_id=grievance_id, status_code=payload.status)
+    return await service.update_status(
+        grievance_id=grievance_id,
+        status_code=payload.status,
+        actor=officer,
+    )
+
+
+@router.get(
+    "/{grievance_id}/history",
+    response_model=GrievanceHistoryList,
+    summary="Read a complaint's status history",
+    responses={
+        401: {"description": "Missing, invalid or expired token"},
+        404: {"description": "No grievance with that id, or not visible to the caller"},
+    },
+)
+async def read_grievance_history(
+    grievance_id: uuid.UUID,
+    user: CurrentUserDep,
+    service: GrievanceServiceDep,
+) -> GrievanceHistoryList:
+    """Return the timeline of a complaint, newest first.
+
+    Any signed-in caller reaches the route; the service decides whether they may
+    see this particular complaint. A citizen asking for somebody else's timeline
+    gets 404, exactly as if the id did not exist.
+
+    Both statuses are returned as code plus label, so a client renders the words
+    an administrator chose without hard-coding them.
+    """
+    items = await service.list_history(grievance_id=grievance_id, viewer=user)
+    return GrievanceHistoryList(
+        items=[GrievanceHistoryEntry.model_validate(item) for item in items],
+    )

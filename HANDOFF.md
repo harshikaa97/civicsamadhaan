@@ -1,8 +1,9 @@
 # CivicSamadhaan — Handoff Document
 
 **Project:** AI-powered civic grievance management platform (backend)
-**Version:** 0.1.0 · **Status:** foundation, authentication and the first grievance
-endpoints are complete and verified. No production deployment yet.
+**Version:** 0.1.0 · **Status:** foundation, authentication, the grievance
+endpoints and status history are complete and verified. No production deployment
+yet.
 **Written:** 14 December 2026, from the code in this archive.
 
 This document is for the next developer. It says what the system must do, how it
@@ -46,10 +47,11 @@ Done:
   `submitted`.
 - FR-7 List your own complaints, newest first, with paging.
 - FR-8 Officers and admins change a complaint's status.
+- FR-9 Record who changed a status, when, and from what; show the record to the
+  reporter and to staff.
 
 Not done yet (see section 7 for order):
 
-- FR-9 Record who changed a status, when, and from what.
 - FR-10 Assign a complaint to a department and an officer.
 - FR-11 Officer queue: all complaints, with filters.
 - FR-12 AI text classification and department suggestion.
@@ -156,9 +158,9 @@ add a `details` array.
 
 ### 2.4 Data model
 
-Five tables. All primary keys are UUIDs generated in Python. All tables carry
-`created_at` and `updated_at` as timezone-aware timestamps stamped by the
-database.
+Six tables. All primary keys are UUIDs generated in Python. Every table carries
+`created_at` as a timezone-aware timestamp stamped by the database. Every table
+except `grievance_status_history` also carries `updated_at`.
 
 ```
 users ──────────────┐
@@ -173,6 +175,11 @@ departments ──► grievances ◄──── grievance_statuses
   description,     department_id (SET NULL),      is_terminal
   contact_email,   reporter_id, assigned_officer_id
   is_active
+
+grievance_status_history  (append-only; never updated, never deleted alone)
+  id, grievance_id (CASCADE), from_status_id (nullable, RESTRICT),
+  to_status_id (RESTRICT), changed_by_id (RESTRICT), created_at
+  INDEX (grievance_id, created_at)
 
 login_attempts  (one row per throttling bucket)
   id, scope ('email'|'ip'), key (SHA-256 hex),
@@ -198,6 +205,7 @@ administrator may extend without a deployment, so it is a table with seeded rows
 | POST | `/api/v1/grievances` | signed-in | file a complaint |
 | GET | `/api/v1/grievances` | signed-in | own complaints, newest first |
 | PATCH | `/api/v1/grievances/{id}/status` | officer, admin | change the status |
+| GET | `/api/v1/grievances/{id}/history` | reporter, officer, admin | every change to the status, newest first |
 
 Interactive documentation is at `/docs`. Login there with the Authorize button.
 
@@ -242,7 +250,8 @@ civicsamadhaan/
 │       ├── 797a1757ccae_create_health_checks_table.py   (first, later dropped)
 │       ├── 4a50f525c0e7_create_core_domain_tables.py    core tables + status seed
 │       ├── a1eba73e0d2a_drop_health_checks_table.py     scaffold cleanup
-│       └── 3c9f2b7a1d54_add_login_attempts.py           rate-limit table (head)
+│       ├── 3c9f2b7a1d54_add_login_attempts.py           rate-limit table
+│       └── c5d2e81f6a37_add_grievance_status_history.py status history (head)
 │
 ├── app/
 │   ├── main.py                   create_app(), lifespan, model registration
@@ -262,7 +271,7 @@ civicsamadhaan/
 │   │       ├── router.py         the one place the URL tree is assembled
 │   │       ├── health.py         /live, /ready
 │   │       ├── auth.py           /register, /login, /me
-│   │       └── grievances.py     POST, GET, PATCH status
+│   │       └── grievances.py     POST, GET, PATCH status, GET history
 │   ├── modules/
 │   │   ├── users/                models, schemas, repository, service, throttle, errors
 │   │   ├── departments/          model only (no endpoints yet)
@@ -278,6 +287,7 @@ civicsamadhaan/
     ├── test_user_schemas.py      registration and password rules
     ├── test_users_repository.py  queries
     ├── test_models.py            schema, constraints, seed rows, relationships
+    ├── test_grievance_history_concurrency.py  row lock, two connections
     ├── test_mapper_registry.py   every model is registered on every startup path
     ├── test_login_throttle.py    limiter unit tests
     ├── api/test_health.py
@@ -286,6 +296,7 @@ civicsamadhaan/
     ├── api/test_login_rate_limit.py
     ├── api/test_guards.py
     ├── api/test_grievances.py
+    ├── api/test_grievance_history.py
     └── scripts/test_create_user.py
 ```
 
@@ -326,8 +337,19 @@ Filtered on the caller's id. `limit` 1–100 (default 20), `offset` ≥ 0. Sorte
 **Change status** — `PATCH /api/v1/grievances/{id}/status` → 200 `GrievanceRead`.
 Officer or admin only, via `require_roles`. Body is `{"status": "<code>"}`. Unknown
 id → 404. Unknown code → 400 with the valid codes in the message. Setting the
-current status returns 200 and writes nothing. Two officers at the same moment:
-last write wins.
+current status returns 200 and writes no history row.
+
+The service locks the grievance row with `SELECT ... FOR UPDATE` before it reads
+the old status. Two officers at the same moment therefore queue: the second waits
+for the first commit, then reads the new status. Every history row states the
+true previous status, and the last commit wins.
+
+**Status history** — `GET /api/v1/grievances/{id}/history` → 200 `{"items": [...]}`,
+newest first. Each item gives `from_status`, `to_status`, `changed_by` and
+`created_at`. The first item has `from_status: null`: the complaint was created.
+The reporter and staff may read the list. Another citizen gets 404, not 403, so
+the endpoint does not reveal that the id exists. The list is not paged; a
+complaint has a few dozen changes at most.
 
 ### 4.2 Other delivered pieces
 
@@ -336,12 +358,14 @@ last write wins.
 - **Staff CLI.** `python -m app.scripts.create_user --email ... --full-name ...
   --role officer`. Password typed twice at a prompt, never an argument. Exit 0
   created, 1 duplicate, 2 invalid input.
-- **Migrations.** Four revisions; the head is `3c9f2b7a1d54`. The status seed uses
-  deterministic UUIDs so a re-created database looks identical.
+- **Migrations.** Five revisions; the head is `c5d2e81f6a37`. The status seed
+  uses deterministic UUIDs so a re-created database looks identical.
 - **Docker.** Two-stage image, non-root user, `pg_isready` healthcheck on the
   database, liveness probe on the API.
-- **Tests.** 190 test cases, all passing. Every test runs against real PostgreSQL
+- **Tests.** 209 test cases, all passing. Every test runs against real PostgreSQL
   inside a transaction that is rolled back, so tests cannot see each other's rows.
+  Three concurrency tests use two separate connections, because a row lock only
+  blocks another transaction.
 - **Docs.** README covers setup, endpoints, error codes, settings, and curl
   examples for every route.
 
@@ -352,9 +376,10 @@ Last full run:
 | Check | Result |
 | --- | --- |
 | `ruff check .` | pass |
-| `ruff format --check .` | pass, 59 files |
+| `ruff format --check .` | pass, 66 files |
 | `mypy app` | pass, 37 source files |
-| `pytest -q -W error::Warning` | 190 passed |
+| `pytest -q -W error::Warning` | 209 passed |
+| `alembic heads` | `c5d2e81f6a37 (head)` |
 | Live HTTP run | register 201, login 200, create 201, bad-field 422, citizen PATCH 403, officer PATCH 200, repeat 200 with unchanged timestamp, bad status 400 |
 | Zip | integrity OK |
 
@@ -363,8 +388,6 @@ Not verified, and why:
 - **Docker build and compose.** The sandbox has no Docker binary and no permission
   to install one. The Dockerfile and compose file are unbuilt. Build them locally
   before trusting them.
-- **Two officers updating at once.** Not tested. The behaviour is known (last
-  write wins) but no test proves it.
 - **A reverse proxy in front of the API.** Not tested; see the IP caveat in
   section 5.
 
@@ -374,46 +397,42 @@ Not verified, and why:
 
 Ordered by what blocks a pilot.
 
-1. **No status history.** A status change records only `updated_at`. Nobody can
-   answer "who closed my complaint, and when?". This is the largest gap: a civic
-   system must be able to show its own decisions. Needs a
-   `grievance_status_history` table and one migration.
-2. **No assignment.** `department_id` and `assigned_officer_id` exist and are
+1. **No assignment.** `department_id` and `assigned_officer_id` exist and are
    always NULL. No route sets them, so every complaint stays unassigned.
-3. **No officer queue.** Officers can change any complaint's status but cannot
+2. **No officer queue.** Officers can change any complaint's status but cannot
    list complaints. There is no way to find the complaint that needs work, except
    by guessing an id.
-4. **No transition rules.** Any existing status can be set from any other,
+3. **No transition rules.** Any existing status can be set from any other,
    including backwards out of `resolved`. The allowed moves are city policy and
    were deliberately left undecided rather than guessed.
-5. **No AI triage.** The product's headline feature does not exist. No queue, no
+4. **No AI triage.** The product's headline feature does not exist. No queue, no
    worker, no model, no `pgvector` extension.
-6. **No notifications.** A citizen has to poll the list to learn about a change.
-7. **No attachments or location.** A pothole complaint has no photo and no
+5. **No notifications.** A citizen has to poll the list to learn about a change.
+6. **No attachments or location.** A pothole complaint has no photo and no
    coordinates.
-8. **No staff or department management over HTTP.** New officers need shell
+7. **No staff or department management over HTTP.** New officers need shell
    access. Departments have a model but no endpoints, so a deployment cannot add
    its own.
-9. **No token revocation and no refresh.** A token works until it expires, even
+8. **No token revocation and no refresh.** A token works until it expires, even
    after logout (there is no logout). Thirty minutes is the only limit on a stolen
    token.
-10. **No password reset.** A user who forgets a password cannot recover the
+9. **No password reset.** A user who forgets a password cannot recover the
     account.
-11. **The client address behind a proxy is wrong.** `request.client.host` is the
+10. **The client address behind a proxy is wrong.** `request.client.host` is the
     proxy's address, so every user would share one rate-limit budget. Reading
     `X-Forwarded-For` without a configured trusted-proxy list would be worse:
     a client can send that header itself. `app/api/v1/auth.py:_client_ip` is the
     single place to fix it.
-12. **No cleanup job for `login_attempts`.** Rows older than two windows are
+11. **No cleanup job for `login_attempts`.** Rows older than two windows are
     deleted on each failure, so the table stays small in practice. A long idle
     period leaves rows behind, which is harmless but untidy.
-13. **No CI.** Nothing runs the checks automatically. There is no git history
-    either: the archive is the record.
-14. **No OpenAPI-generated client,** no pagination on `total`, no cursor paging,
+12. **No CI.** Nothing runs the checks automatically. The repository has git
+    history, but no pipeline runs ruff, mypy and pytest on a push.
+13. **No OpenAPI-generated client,** no pagination on `total`, no cursor paging,
     no free-text search, no sorting options.
-15. **No metrics or tracing.** Logs are structured enough to debug a request, but
+14. **No metrics or tracing.** Logs are structured enough to debug a request, but
     there is no request id, no latency metric and no error rate.
-16. **No data retention or deletion policy.** `grievances.reporter_id` is
+15. **No data retention or deletion policy.** `grievances.reporter_id` is
     RESTRICT on purpose, so deleting a user is blocked while their complaints
     exist. A privacy request needs a designed answer.
 
@@ -443,6 +462,10 @@ Ordered by what blocks a pilot.
 | Unique constraint is the truth, pre-check is advice | Two concurrent registrations cannot both win | A savepoint and an `IntegrityError` branch |
 | `load_all_models()` at every entry point | Fixes a real 500 found in testing: relationships resolve by name on first query | One extra import list to maintain |
 | Settings read from the environment only | One place that spells a variable name; startup fails loudly | `.env` must exist, or variables must be exported |
+| Status history is append-only | A civic record must not change after the fact: no `updated_at`, no UPDATE path, no DELETE route | A wrong entry is corrected by a new entry, not an edit |
+| History row in the same transaction as the change | Either both rows exist or neither does; a failed change leaves no history | The history write cannot be retried on its own |
+| `SELECT FOR UPDATE` on the grievance row | Without a lock two officers read the same old status, so one history row would be wrong | The change holds a row lock until commit, so the transaction must stay short |
+| `FOR UPDATE` query without a join | A locked join returned NULL status columns after the lock wait (see 6.5) | The service reads the status in a second, small query |
 
 ### 6.2 Runtime and development dependencies
 
@@ -529,6 +552,18 @@ These are failures that happened in this project. Do not repeat them.
    service boundary.
 5. **Mocked database tests hid a startup bug.** The mapper-registry failure only
    appeared against a real process. Tests use real Postgres for this reason.
+6. **`FOR UPDATE` with an eager-loaded join returned NULL columns.** A
+   `select(Grievance).with_for_update().options(joinedload(Grievance.status))`
+   gave `status = None` after the lock wait in a second connection, so the
+   history row had no `from_status_id`. The lock query now reads the grievance
+   row alone; the status comes from a separate query after the lock.
+7. **A locked row without its relationship breaks the response.** The no-op
+   path returned a row whose `status` was never loaded, and serialisation raised
+   `MissingGreenlet`. The no-op path re-reads the row with `get()` before it
+   returns.
+8. **`now()` is the transaction start time.** Rows written in one transaction
+   share `created_at`, so history order is not visible inside a single test
+   transaction. Tests that check order set timestamps explicitly.
 
 ---
 
@@ -537,15 +572,21 @@ These are failures that happened in this project. Do not repeat them.
 Each milestone is additive: a new table or endpoint, never a rewrite. Each ends
 with the full check set and a fresh archive.
 
-### Milestone 1 — Status history (do this first)
+### Milestone 1 — Status history (done)
 
-- New table `grievance_status_history`: grievance id, old status id (nullable),
-  new status id, changed by (user id), note (nullable), created_at.
-- `PATCH /grievances/{id}/status` writes one history row in the same transaction.
-- `GET /grievances/{id}/history` for the reporter and for staff.
-- Migration with a `down_revision` on `3c9f2b7a1d54`.
-- Acceptance: a citizen can see every change to their complaint, with who and
-  when; a failed status change writes no history.
+Done on branch `milestone-1-status-history`. Migration `c5d2e81f6a37`;
+`GET /grievances/{id}/history`; `PATCH .../status` writes one row under a row
+lock. Two changes from the plan below: the `note` column is deferred (no writer
+wants one yet) and there is no backfill, because a backfill would invent actors
+and timestamps.
+
+- ~~New table `grievance_status_history`: grievance id, old status id (nullable),
+  new status id, changed by (user id), note (nullable), created_at.~~
+- ~~`PATCH /grievances/{id}/status` writes one history row in the same transaction.~~
+- ~~`GET /grievances/{id}/history` for the reporter and for staff.~~
+- ~~Migration with a `down_revision` on `3c9f2b7a1d54`.~~
+- ~~Acceptance: a citizen can see every change to their complaint, with who and
+  when; a failed status change writes no history.~~
 
 ### Milestone 2 — Assignment and the officer queue
 
@@ -620,9 +661,10 @@ with the full check set and a fresh archive.
 
 ## Appendix B — Repository state
 
-- Version 0.1.0. No git repository, no commits, no tags: the archive is the
-  record. Initialize git and commit this state before Milestone 1.
-- 190 test cases, all green at handoff.
-- Migration head: `3c9f2b7a1d54`.
+- Version 0.1.0. Git is in use: the verified baseline is commit `a014014` on
+  `main`. Milestone 1 sits on branch `milestone-1-status-history` and is not yet
+  committed. Nothing is pushed.
+- 209 test cases, all green at handoff.
+- Migration head: `c5d2e81f6a37`.
 - The zip holds the whole project: source, tests, migrations, Docker files,
   README and this document. It excludes `.venv`, caches and `.env`.
