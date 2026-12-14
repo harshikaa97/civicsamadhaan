@@ -34,6 +34,11 @@ from app.db.session import get_db
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
+# Settings require a JWT signing key, and it must be present before anything
+# constructs Settings. Providing a known test-only value here means the suite
+# does not depend on the developer's .env or on the shell that launched pytest.
+os.environ.setdefault("JWT_SECRET_KEY", "test-only-jwt-secret-key-0123456789abcdef")
+
 # NOTE: ``app.main`` is imported inside the ``client`` fixture, not here.
 # ``app/main.py`` builds a module-level ``app = create_app()``, which reads the
 # settings — so importing it needs DATABASE_URL to exist. Importing it lazily,
@@ -51,7 +56,10 @@ def database_url() -> Iterator[str]:
         return
 
     # Imported lazily so the default path costs nothing when an override is used.
-    from testcontainers.postgres import PostgresContainer
+    # ``testcontainers.community.*`` is the current location; the old module
+    # ``testcontainers.postgres`` is a shim that raises a DeprecationWarning,
+    # which ``-W error::Warning`` would turn into a failure.
+    from testcontainers.community.postgres import PostgresContainer
 
     with PostgresContainer("postgres:16-alpine", driver="asyncpg") as postgres:
         yield postgres.get_connection_url()

@@ -20,7 +20,17 @@ htmlcov/
 # .env.example IS committed; everything else of this shape is not.
 .env
 .env.*
+*.env
 !.env.example
+
+# Key material and credentials. Blocks the whole family, so a stray `*.pem`
+# dropped in for local TLS testing cannot be staged by accident.
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials.json
 
 # Editors
 .idea/

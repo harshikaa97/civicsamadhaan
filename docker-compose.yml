@@ -36,8 +36,7 @@ services:
       context: .
       dockerfile: Dockerfile
     env_file:
-      - path: .env
-        required: false
+      - .env
     environment:
       # IMPORTANT: this overrides DATABASE_URL from .env.
       #

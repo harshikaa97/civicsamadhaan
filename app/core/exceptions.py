@@ -18,6 +18,7 @@ they never build JSONResponse by hand, and their services never import FastAPI.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
@@ -51,9 +52,47 @@ class AppError(Exception):
     code: str = "internal_error"
     default_message: str = "Something went wrong."
 
+    # Optional response headers. A 401 is required to advertise how to
+    # authenticate (RFC 9110), and clients and proxies do act on it: without
+    # ``WWW-Authenticate: Bearer`` some HTTP clients never retry with a token.
+    headers: Mapping[str, str] | None = None
+
     def __init__(self, message: str | None = None) -> None:
         self.message = message or self.default_message
         super().__init__(self.message)
+
+
+class UnauthenticatedError(AppError):
+    """401 — no usable credentials were presented.
+
+    Generalized rather than specific on purpose: a missing header, a malformed
+    token, an expired one and a signature that does not verify all get this same
+    response. Only the log records which one it was.
+
+    Lives here, not in a module, because every protected route raises it. A
+    module-level home would make the second module import the first for no
+    reason.
+    """
+
+    status_code = 401
+    code = "not_authenticated"
+    # One message for every cause, including "expired": pointing at the expired
+    # token tells an attacker their forged token was structurally fine.
+    default_message = "Authentication required. Send a valid bearer token."
+    headers = {"WWW-Authenticate": "Bearer"}
+
+
+class PermissionDeniedError(AppError):
+    """403 — the caller is authenticated, but the action is not allowed.
+
+    Distinct from 401 because the client's response differs: retrying with the
+    same token will never work, so the app should show "not allowed" rather than
+    the login form.
+    """
+
+    status_code = 403
+    code = "permission_denied"
+    default_message = "You do not have permission to perform this action."
 
 
 def _error_response(
@@ -62,11 +101,16 @@ def _error_response(
     code: str,
     message: str,
     details: object | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> JSONResponse:
     body: dict[str, object] = {"code": code, "message": message}
     if details is not None:
         body["details"] = details
-    return JSONResponse(status_code=status_code, content={"error": body})
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": body},
+        headers=headers,
+    )
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -90,7 +134,12 @@ def register_exception_handlers(app: FastAPI) -> None:
         logger.warning(
             "app_error code=%s status=%s path=%s", exc.code, exc.status_code, request.url.path
         )
-        return _error_response(status_code=exc.status_code, code=exc.code, message=exc.message)
+        return _error_response(
+            status_code=exc.status_code,
+            code=exc.code,
+            message=exc.message,
+            headers=exc.headers,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(

@@ -25,11 +25,12 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import get_settings
 from app.db.base import Base
+from app.db.models import load_all_models
 
-# Import every module that defines models. This import is for its side effect:
-# declaring a model registers it on Base.metadata. Add a line per feature module
-# as the project grows (a missing line here = a missing table in autogenerate).
-from app.modules.health import models as health_models  # noqa: F401
+# Declaring a model registers it on Base.metadata, and a model that was never
+# imported is invisible to autogenerate. One shared loader means the app and
+# Alembic cannot disagree about which models exist.
+load_all_models()
 
 config = context.config
 
